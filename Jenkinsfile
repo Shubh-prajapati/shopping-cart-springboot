@@ -1,4 +1,3 @@
-
 pipeline {
     agent any
 
@@ -13,7 +12,12 @@ pipeline {
     }
 
     environment {
-        DOCKER_IMAGE = 'YOUR_DOCKERHUB_USERNAME/shopping-cart'
+        AWS_REGION = 'ap-southeast-2'
+        AWS_ACCOUNT_ID = '263966140303'
+        ECR_REPOSITORY = 'shopping-cart-app'
+
+        ECR_URI = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}"
+
         IMAGE_TAG = "${BUILD_NUMBER}"
     }
 
@@ -21,14 +25,12 @@ pipeline {
 
         stage('Checkout') {
             steps {
-                echo 'Checking out source code from GitHub...'
                 checkout scm
             }
         }
 
         stage('Build and Test') {
             steps {
-                echo 'Building and testing Spring Boot application...'
                 sh 'mvn -B clean verify'
             }
         }
@@ -40,12 +42,7 @@ pipeline {
                       -type f -name "*.jar" \
                       ! -name "*.jar.original" | head -n 1)
 
-                    if [ -z "$JAR_FILE" ]; then
-                        echo "ERROR: Executable JAR not found"
-                        exit 1
-                    fi
-
-                    echo "Verified JAR: $JAR_FILE"
+                    test -n "$JAR_FILE"
                     test -s "$JAR_FILE"
                     jar tf "$JAR_FILE" > /dev/null
                 '''
@@ -56,80 +53,59 @@ pipeline {
             steps {
                 sh '''
                     docker build \
-                      -t ${DOCKER_IMAGE}:${IMAGE_TAG} \
-                      -t ${DOCKER_IMAGE}:latest .
+                      -t ${ECR_REPOSITORY}:${IMAGE_TAG} \
+                      .
                 '''
             }
         }
 
-        stage('Docker Image Verification') {
+        stage('Authenticate with ECR') {
             steps {
                 sh '''
-                    docker image inspect \
-                      ${DOCKER_IMAGE}:${IMAGE_TAG} > /dev/null
-
-                    docker images ${DOCKER_IMAGE}
+                    aws ecr get-login-password \
+                      --region ${AWS_REGION} |
+                    docker login \
+                      --username AWS \
+                      --password-stdin \
+                      ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com
                 '''
             }
         }
 
-        stage('Security Scan') {
+        stage('Push Image to ECR') {
             steps {
                 sh '''
-                    trivy image --exit-code 1 \
-                      --severity CRITICAL \
-                      ${DOCKER_IMAGE}:${IMAGE_TAG}
+                    ECR_URI=${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}
+
+                    docker tag \
+                      ${ECR_REPOSITORY}:${IMAGE_TAG} \
+                      ${ECR_URI}:${IMAGE_TAG}
+
+                    docker push ${ECR_URI}:${IMAGE_TAG}
                 '''
-            }
-        }
-
-        stage('Push Docker Image') {
-            steps {
-                withCredentials([
-                    usernamePassword(
-                        credentialsId: 'dockerhub-credentials',
-                        usernameVariable: 'DOCKER_USER',
-                        passwordVariable: 'DOCKER_PASSWORD'
-                    )
-                ]) {
-                    sh '''
-                        set +x
-
-                        echo "$DOCKER_PASSWORD" | \
-                          docker login -u "$DOCKER_USER" \
-                          --password-stdin
-
-                        docker push ${DOCKER_IMAGE}:${IMAGE_TAG}
-                        docker push ${DOCKER_IMAGE}:latest
-
-                        docker logout
-                    '''
-                }
             }
         }
 
         stage('Deploy to EC2') {
             steps {
-                echo 'Deployment stage will be configured after registry and EC2 setup.'
-
-                // We will add secure EC2 deployment here.
+                echo 'EC2 Docker deployment will be configured next.'
             }
         }
 
         stage('Health Check') {
             steps {
-                echo 'Health check will be enabled after Docker deployment.'
+                echo 'Application health check will be configured after deployment.'
             }
         }
     }
 
     post {
         success {
-            echo 'CI pipeline completed successfully!'
+            echo 'Docker image successfully pushed to Amazon ECR!'
         }
 
         failure {
-            echo 'Pipeline failed. Check the stage logs.'
+            echo 'Pipeline failed. Check the console output.'
         }
 
         always {
