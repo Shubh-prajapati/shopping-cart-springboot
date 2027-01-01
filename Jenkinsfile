@@ -1,68 +1,110 @@
 pipeline {
-
     agent any
 
     tools {
         maven 'Maven'
     }
 
-    environment {
-        AWS_REGION = "ap-south-1"
-        AWS_ACCOUNT_ID = "679846927479"
-        IMAGE_NAME = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/shopping-cart-app:v1"
+    options {
+        skipDefaultCheckout(true)
+        timestamps()
     }
 
     stages {
 
         stage('Checkout') {
             steps {
-                git branch: 'release/develop_release',
-                credentialsId: 'git-key',
-                url: 'https://github.com/Shubh-prajapati/shopping-cart-springboot.git'
+                echo 'Checking out application source code...'
+                checkout scm
             }
         }
 
         stage('Build and Test') {
             steps {
-                sh 'mvn clean package'
+                echo 'Building and testing Spring Boot application...'
+                sh 'mvn -B clean package'
             }
         }
 
-        stage('Build Docker Image') {
+        stage('Verify JAR') {
             steps {
-                sh 'docker build -t $IMAGE_NAME .'
+                echo 'Verifying generated executable JAR...'
+
+                sh '''
+                    JAR_FILE=$(find target -maxdepth 1 -type f \
+                        -name "*.jar" ! -name "*.jar.original" \
+                        | head -n 1)
+
+                    if [ -z "$JAR_FILE" ]; then
+                        echo "ERROR: Executable JAR not found."
+                        exit 1
+                    fi
+
+                    echo "Generated JAR: $JAR_FILE"
+                    test -s "$JAR_FILE"
+                    jar tf "$JAR_FILE" > /dev/null
+                '''
             }
         }
 
-        stage('Login to AWS ECR') {
+        stage('Archive Artifact') {
             steps {
-                withCredentials([[
-                    $class: 'AmazonWebServicesCredentialsBinding',
-                    credentialsId: '679846927479'
-                ]]) {
-                    sh '''
-                    aws ecr get-login-password --region $AWS_REGION | \
-                    docker login --username AWS --password-stdin \
-                    $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com
-                    '''
-                }
+                archiveArtifacts(
+                    artifacts: 'target/*.jar',
+                    excludes: '**/*.jar.original',
+                    fingerprint: true
+                )
             }
         }
 
-        stage('Push Docker Image to ECR') {
+        stage('Copy JAR to Staging') {
             steps {
-                sh 'docker push $IMAGE_NAME'
+                echo 'Copying JAR to deployment staging directory...'
+
+                sh '''
+                    JAR_FILE=$(find target -maxdepth 1 -type f \
+                        -name "*.jar" ! -name "*.jar.original" \
+                        | head -n 1)
+
+                    test -n "$JAR_FILE"
+
+                    install -m 0640 "$JAR_FILE" \
+                        /var/lib/shopping-cart-deploy/app.jar
+
+                    ls -lh /var/lib/shopping-cart-deploy/app.jar
+                '''
+            }
+        }
+
+        stage('Deploy to EC2') {
+            steps {
+                echo 'Deploying application using deployment script...'
+
+                sh '''
+                    sudo -n /usr/local/sbin/deploy-shopping-cart
+                '''
+            }
+        }
+
+        stage('Health Check') {
+            steps {
+                echo 'Checking application health...'
+
+                sh '''
+                    curl --fail --silent --show-error \
+                        http://127.0.0.1:8080/actuator/health
+                '''
             }
         }
     }
 
     post {
         success {
-            echo 'Pipeline executed successfully'
+            echo 'SUCCESS: Shopping Cart application deployed successfully!'
         }
 
         failure {
-            echo 'Pipeline execution failed'
+            echo 'FAILURE: Pipeline failed. Check the stage logs.'
         }
     }
 }
