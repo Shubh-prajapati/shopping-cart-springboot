@@ -1,3 +1,4 @@
+
 pipeline {
     agent any
 
@@ -8,13 +9,19 @@ pipeline {
     options {
         skipDefaultCheckout(true)
         timestamps()
+        disableConcurrentBuilds()
+    }
+
+    environment {
+        DOCKER_IMAGE = 'YOUR_DOCKERHUB_USERNAME/shopping-cart'
+        IMAGE_TAG = "${BUILD_NUMBER}"
     }
 
     stages {
 
         stage('Checkout') {
             steps {
-                echo 'Checking out application source code...'
+                echo 'Checking out source code from GitHub...'
                 checkout scm
             }
         }
@@ -22,89 +29,111 @@ pipeline {
         stage('Build and Test') {
             steps {
                 echo 'Building and testing Spring Boot application...'
-                sh 'mvn -B clean package'
+                sh 'mvn -B clean verify'
             }
         }
 
         stage('Verify JAR') {
             steps {
-                echo 'Verifying generated executable JAR...'
-
                 sh '''
-                    JAR_FILE=$(find target -maxdepth 1 -type f \
-                        -name "*.jar" ! -name "*.jar.original" \
-                        | head -n 1)
+                    JAR_FILE=$(find target -maxdepth 1 \
+                      -type f -name "*.jar" \
+                      ! -name "*.jar.original" | head -n 1)
 
                     if [ -z "$JAR_FILE" ]; then
-                        echo "ERROR: Executable JAR not found."
+                        echo "ERROR: Executable JAR not found"
                         exit 1
                     fi
 
-                    echo "Generated JAR: $JAR_FILE"
+                    echo "Verified JAR: $JAR_FILE"
                     test -s "$JAR_FILE"
                     jar tf "$JAR_FILE" > /dev/null
                 '''
             }
         }
 
-        stage('Archive Artifact') {
+        stage('Build Docker Image') {
             steps {
-                archiveArtifacts(
-                    artifacts: 'target/*.jar',
-                    excludes: '**/*.jar.original',
-                    fingerprint: true
-                )
+                sh '''
+                    docker build \
+                      -t ${DOCKER_IMAGE}:${IMAGE_TAG} \
+                      -t ${DOCKER_IMAGE}:latest .
+                '''
             }
         }
 
-        stage('Copy JAR to Staging') {
+        stage('Docker Image Verification') {
             steps {
-                echo 'Copying JAR to deployment staging directory...'
-
                 sh '''
-                    JAR_FILE=$(find target -maxdepth 1 -type f \
-                        -name "*.jar" ! -name "*.jar.original" \
-                        | head -n 1)
+                    docker image inspect \
+                      ${DOCKER_IMAGE}:${IMAGE_TAG} > /dev/null
 
-                    test -n "$JAR_FILE"
-
-                    install -m 0640 "$JAR_FILE" \
-                        /var/lib/shopping-cart-deploy/app.jar
-
-                    ls -lh /var/lib/shopping-cart-deploy/app.jar
+                    docker images ${DOCKER_IMAGE}
                 '''
+            }
+        }
+
+        stage('Security Scan') {
+            steps {
+                sh '''
+                    trivy image --exit-code 1 \
+                      --severity CRITICAL \
+                      ${DOCKER_IMAGE}:${IMAGE_TAG}
+                '''
+            }
+        }
+
+        stage('Push Docker Image') {
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'dockerhub-credentials',
+                        usernameVariable: 'DOCKER_USER',
+                        passwordVariable: 'DOCKER_PASSWORD'
+                    )
+                ]) {
+                    sh '''
+                        set +x
+
+                        echo "$DOCKER_PASSWORD" | \
+                          docker login -u "$DOCKER_USER" \
+                          --password-stdin
+
+                        docker push ${DOCKER_IMAGE}:${IMAGE_TAG}
+                        docker push ${DOCKER_IMAGE}:latest
+
+                        docker logout
+                    '''
+                }
             }
         }
 
         stage('Deploy to EC2') {
             steps {
-                echo 'Deploying application using deployment script...'
+                echo 'Deployment stage will be configured after registry and EC2 setup.'
 
-                sh '''
-                    sudo -n /usr/local/sbin/deploy-shopping-cart
-                '''
+                // We will add secure EC2 deployment here.
             }
         }
 
         stage('Health Check') {
             steps {
-                echo 'Checking application health...'
-
-                sh '''
-                    curl --fail --silent --show-error \
-                        http://127.0.0.1:8080/actuator/health
-                '''
+                echo 'Health check will be enabled after Docker deployment.'
             }
         }
     }
 
     post {
         success {
-            echo 'SUCCESS: Shopping Cart application deployed successfully!'
+            echo 'CI pipeline completed successfully!'
         }
 
         failure {
-            echo 'FAILURE: Pipeline failed. Check the stage logs.'
+            echo 'Pipeline failed. Check the stage logs.'
+        }
+
+        always {
+            echo 'Pipeline execution completed.'
         }
     }
 }
